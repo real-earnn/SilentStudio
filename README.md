@@ -20,8 +20,11 @@ release `v<versionName>`.
 
 ## Signing
 
-The release is signed with the upload keystore. The keystore itself is
-**not** in this repo — it is stored as the `KEYSTORE_BASE64` repo secret
-(along with `KEYSTORE_PASSWORD`, `KEY_PASSWORD`, `KEY_ALIAS`). The workflow
-decodes it at build time and writes `key.properties` from the secrets.
-A local backup of the keystore lives in the owner's private files.
+The release is signed with the shared production upload keystore
+(`silent_production.keystore` — the same one SilentGram and Pak Sim Data
+use). The keystore itself is **not** in this repo — it is stored as the
+`SIGNING_KEYSTORE_BASE64` repo secret (along with
+`SIGNING_STORE_PASSWORD`, `SIGNING_KEY_PASSWORD`, `SIGNING_KEY_ALIAS`).
+The workflow builds unsigned, then signs APK + AAB in the
+"Sign APK + AAB" step (SilentGram pattern: zipalign + apksigner for the
+APK, jarsigner for the AAB).

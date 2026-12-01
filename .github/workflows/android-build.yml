@@ -51,49 +51,65 @@ jobs:
           echo "VERSION_NAME=$NAME" >> $GITHUB_ENV
           echo "Building version: $NAME (code $CODE)"
 
-      # Restore the upload keystore from the KEYSTORE_BASE64 repo secret.
-      # The keystore itself is never committed to this public repo.
-      - name: Restore Upload Keystore
-        run: |
-          if [ -z "${{ secrets.KEYSTORE_BASE64 }}" ]; then
-            echo "::error::KEYSTORE_BASE64 secret is not set"
-            exit 1
-          fi
-          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > upload.keystore
-          ls -lh upload.keystore
-          echo "Keystore restored."
-
-      # Create key.properties from repo secrets (never committed).
-      - name: Create key.properties
-        run: |
-          cat > key.properties <<EOF
-          storePassword=${{ secrets.KEYSTORE_PASSWORD }}
-          keyPassword=${{ secrets.KEY_PASSWORD }}
-          keyAlias=${{ secrets.KEY_ALIAS }}
-          storeFile=upload.keystore
-          EOF
-          echo "key.properties created."
-
-      # Keystore SHA-256 (informational — also the future upload-key fingerprint).
-      - name: Extract Keystore SHA-256
-        run: |
-          HASH=$(keytool -list -v \
-                    -keystore upload.keystore \
-                    -alias "${{ secrets.KEY_ALIAS }}" \
-                    -storepass "${{ secrets.KEYSTORE_PASSWORD }}" \
-                  | grep "SHA256:" | head -1 | awk '{print $2}' \
-                  | tr -d ':' | tr 'A-F' 'a-f')
-          if [ -z "$HASH" ]; then
-            echo "::error::Failed to extract SHA-256"
-            exit 1
-          fi
-          echo "Signature SHA-256: $HASH"
-
-      - name: Build Signed APK
+      - name: Build APK (unsigned)
         run: gradle clean assembleRelease --stacktrace --no-daemon
 
-      - name: Build Signed AAB
+      - name: Build AAB (unsigned)
         run: gradle bundleRelease --stacktrace --no-daemon
+
+      # Sign APK + AAB with the shared production keystore (SilentGram pattern).
+      # The keystore lives ONLY in GitHub Secrets (this repo is public — the
+      # keystore + passwords must NEVER be committed):
+      #   SIGNING_KEYSTORE_BASE64 — base64 of silent_production.keystore
+      #   SIGNING_STORE_PASSWORD, SIGNING_KEY_PASSWORD, SIGNING_KEY_ALIAS
+      # No debug fallback: a Play-bound build must fail loudly if the
+      # secrets are missing, never silently sign with a throwaway key.
+      - name: Sign APK + AAB (production keystore from Secrets)
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+        run: |
+          if [ -z "$SIGNING_KEYSTORE_BASE64" ]; then
+            echo "::error::SIGNING_KEYSTORE_BASE64 secret is not set"
+            exit 1
+          fi
+          echo "$SIGNING_KEYSTORE_BASE64" | base64 -d > /tmp/release.keystore
+          KS=/tmp/release.keystore
+          KS_ALIAS="$SIGNING_KEY_ALIAS"
+          KS_STORE_PASS="$SIGNING_STORE_PASSWORD"
+          KS_KEY_PASS="$SIGNING_KEY_PASSWORD"
+          echo "Signing with the production keystore."
+          APK=$(find app/build/outputs/apk/release -name "*.apk" | head -1)
+          AAB=$(find app/build/outputs/bundle/release -name "*.aab" | head -1)
+          echo "Found APK: $APK"
+          echo "Found AAB: $AAB"
+          # Sign the APK (zipalign + apksigner).
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/36.0.0"
+          "$BUILD_TOOLS/zipalign" -f 4 "$APK" /tmp/SilentStudio-aligned.apk
+          "$BUILD_TOOLS/apksigner" sign --ks "$KS" \
+            --ks-key-alias "$KS_ALIAS" \
+            --ks-pass "pass:$KS_STORE_PASS" --key-pass "pass:$KS_KEY_PASS" \
+            --out /tmp/SilentStudio-release.apk /tmp/SilentStudio-aligned.apk
+          "$BUILD_TOOLS/apksigner" verify /tmp/SilentStudio-release.apk
+          cp /tmp/SilentStudio-release.apk "$APK"
+          # Sign the AAB with jarsigner (NOT apksigner: apksigner only signs
+          # APKs). Strip any pre-existing signature first so the bundle
+          # carries exactly one signature chain.
+          zip -d "$AAB" "META-INF/*" || true
+          jarsigner -verbose -sigalg SHA256withRSA -digestalg SHA-256 \
+            -keystore "$KS" -storepass "$KS_STORE_PASS" -keypass "$KS_KEY_PASS" \
+            "$AAB" "$KS_ALIAS"
+          # The AAB must carry exactly ONE signature chain (ours) — fail the
+          # build here instead of letting Play reject it later.
+          jarsigner -verify "$AAB"
+          RSA_COUNT=$(unzip -l "$AAB" | grep -c '\.RSA$' || true)
+          if [ "$RSA_COUNT" -ne 1 ]; then
+            echo "::error::Expected exactly 1 .RSA signature in the AAB, found $RSA_COUNT"
+            exit 1
+          fi
+          ls -lh "$APK" "$AAB"
 
       - name: Prepare Release Files
         run: |
